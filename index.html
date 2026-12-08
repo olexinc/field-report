@@ -392,18 +392,19 @@ function newItem(I,type){I.seq=(I.seq||0)+1;return{id:uid(),seq:I.seq,type:type|
 
 const saveTimers=new Map();
 function saveInsp(I,now){I.updated=new Date().toISOString();clearTimeout(saveTimers.get(I.id));
- const go=async()=>{saveTimers.delete(I.id);try{await dbPut("insp",JSON.parse(JSON.stringify(I)));setStat()}catch(e){setStat(e)}};
+ const go=async()=>{saveTimers.delete(I.id);try{await dbPut("insp",JSON.parse(JSON.stringify(I)));setStat();drvSoon(120000)}catch(e){setStat(e)}};
  if(now)return go();saveTimers.set(I.id,setTimeout(go,350))}
 async function flushSaves(){const ids=[...saveTimers.keys()];for(const id of ids){clearTimeout(saveTimers.get(id));saveTimers.delete(id);const I=S.insps.find(i=>i.id===id);if(I)try{await dbPut("insp",JSON.parse(JSON.stringify(I)))}catch(e){}}}
 async function saveMeta(){try{await dbPut("meta",{cur:S.cur,settings:S.settings,lastBackup:S.lastBackup},"app")}catch(e){}}
 document.addEventListener("visibilitychange",()=>{if(document.hidden)flushSaves()});
+document.addEventListener("change",e=>{if(e.target&&e.target.id==="dAuto"&&DRV){DRV.auto=e.target.checked;drvSaveCfg();if(DRV.auto)drvSoon(1000)}});
 window.addEventListener("pagehide",flushSaves);
 
 function setStat(err){const e=$("stat");if(!DB||err){e.className="stat warn";e.innerHTML="Not saving on this device<br>Back up before closing";return}
- const days=S.lastBackup?Math.floor((Date.now()-new Date(S.lastBackup))/864e5):null;
+ const lb=[S.lastBackup,DRV&&DRS.last].filter(Boolean).sort().pop(),days=lb?Math.floor((Date.now()-new Date(lb))/864e5):null;
  const t=new Date().toLocaleTimeString([],{hour:"numeric",minute:"2-digit"});
  if(S.insps.some(i=>i.items.length)&&(days===null||days>=7)){e.className="stat warn";e.innerHTML="Saved "+t+"<br>"+(days===null?"Not backed up yet":"Backup "+days+" days old")}
- else{e.className="stat";e.innerHTML="Saved on this device<br>"+t}}
+ else{e.className="stat";e.innerHTML=(DRV&&DRS.last&&!drvPending().length?"Saved · in Google Drive":"Saved on this device")+"<br>"+t}}
 
 /* ---------- media ---------- */
 function shrinkImage(file,max=1600){return new Promise(res=>{const u=URL.createObjectURL(file),img=new Image();
@@ -788,8 +789,9 @@ function viewHist(){const n=listedInsps().length,nr=REPS.length;
 function viewMore(){const s=S.settings,days=S.lastBackup?Math.floor((Date.now()-new Date(S.lastBackup))/864e5):null;
  return`<div class="sec-h" style="margin-top:4px"><h2>Backup &amp; settings</h2></div>
  <div class="list">
+ ${driveCard()}
  <section class="card tip"><h3>Your data</h3>
-  <p style="margin:0">Inspections, photos and video are saved on this phone only. Nobody else can see them until you export or share a report. Back up weekly so a lost phone or a cleared browser doesn't take your history with it.</p>
+  <p style="margin:0">${DRV?"Inspections, photos and video are saved on this phone and copied to Google Drive. A .zip backup is still useful for moving everything to a new phone.":"Inspections, photos and video are saved on this phone only. Nobody else can see them until you export or share a report. Back up weekly so a lost phone or a cleared browser doesn't take your history with it."}</p>
   <p class="muted" style="margin:8px 0 0">Last backup: <b>${days===null?"never":days===0?"today":days+" day"+(days===1?"":"s")+" ago"}</b></p>
   <div id="usage" class="muted" style="font-size:14px;margin-top:6px"></div>
   <div class="grid2" style="margin-top:10px"><button type="button" class="btn pri" id="mBackup">Back up everything (.zip)</button><button type="button" class="btn" id="mRestore">Restore a backup</button></div>
@@ -1012,6 +1014,9 @@ $("app").addEventListener("click",async e=>{const b=e.target.closest("button");i
  if(b.id==="hNew"){startNew();return}
  if(b.id==="hXlsx"){exportAll(b);return}
  if(b.id==="mBackup"){backupAll(b);return}
+ if(b.id==="dConnect"){drvConnect(b);return}
+ if(b.id==="dSync"){drvSync(true);return}
+ if(b.id==="dOff")return arm(b,"drvoff","Tap again to disconnect",async()=>{DRV=null;await drvSaveCfg();render();toast("Drive sync is off on this phone. Files already in Drive stay there.")});
  if(b.id==="mRestore"){$("inRestore").click();return}
  if(b.id==="mShareApp"){shareApp();return}
  if(b.id==="mCopyApp"){copyText(appURL(),"App link copied.");return}
@@ -1150,6 +1155,76 @@ async function exportAll(btn){return withBtn(btn,"Building Excel…",async()=>{i
  XLSX.utils.book_append_sheet(wb,sheet(L.flatMap(I=>I.items.filter(isSafety).map(x=>itemRow(I,x,true)))),"Safety Critical");
  await saveFile(new Blob([XLSX.write(wb,{bookType:"xlsx",type:"array"})]),"Field-Inspections_All_"+today()+".xlsx")})}
 
+
+/* ---------- Google Drive sync (through the Apps Script in the owner's district Google account) ---------- */
+let DRV=null;               // {u:script url, k:key, auto:true, folder, owner, link}
+let DRS={insp:{},last:null,err:""}; // what is already in Drive
+let drvRunning=false,drvTimer=null,drvProg="";
+const DRV_SMALL=20e6, DRV_CHUNK=8*1024*1024;
+async function drvLoad(){try{DRV=(await dbGet("meta","drive"))||null;DRS=(await dbGet("meta","driveState"))||DRS;DRS.insp=DRS.insp||{}}catch(e){}}
+async function drvSaveCfg(){try{DRV?await dbPut("meta",DRV,"drive"):await dbDel("meta","drive")}catch(e){}}
+async function drvSaveState(){try{await dbPut("meta",JSON.parse(JSON.stringify(DRS)),"driveState")}catch(e){}}
+function drvParse(code){code=String(code||"").trim();const m=code.match(/drive=([A-Za-z0-9_\-]+)/);if(m)code=m[1];
+ try{const o=JSON.parse(decodeURIComponent(escape(atob(code.replace(/-/g,"+").replace(/_/g,"/")))));if(o&&/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(o.u)&&o.k)return{u:o.u,k:o.k}}catch(e){}return null}
+async function drvCall(body,cfg){const c=cfg||DRV;const r=await fetch(c.u,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({...body,key:c.k}),redirect:"follow"});
+ let j;try{j=await r.json()}catch(e){throw new Error("Google Drive didn't answer. The sync script may need to be deployed with access set to Anyone.")}
+ if(!j.ok)throw new Error(j.error==="key"?"The Drive setup code is wrong or out of date. Paste the current one.":("Drive: "+(j.error||"upload failed")));return j}
+const b64=blob=>new Promise((res,rej)=>{const f=new FileReader();f.onload=()=>res(String(f.result).split(",")[1]||"");f.onerror=()=>rej(f.error);f.readAsDataURL(blob)});
+async function drvPut(path,name,blob,replace){const mime=blob.type||"application/octet-stream";
+ if(blob.size<=DRV_SMALL)return drvCall({action:"put",path,name,mime,replace:!!replace,data:await b64(blob)});
+ const st=await drvCall({action:"start",path,name,mime,size:blob.size,replace:!!replace});if(st.skipped)return st;
+ for(let off=0;off<blob.size;off+=DRV_CHUNK){const part=blob.slice(off,Math.min(blob.size,off+DRV_CHUNK));
+  drvProg=name.replace(/^.*\//,"")+" "+Math.round(off/blob.size*100)+"%";drvShow();
+  const r=await drvCall({action:"chunk",session:st.session,offset:off,size:blob.size,mime,data:await b64(part)});if(r.done)return r}
+ return st}
+const drvPath=I=>{const i=I.info;return[(i.site||"Untitled site").trim(),[i.date||"",i.type||"",i.area||"",String(I.id).slice(-4)].filter(Boolean).join(" - ")]};
+const drvList=()=>S.insps.filter(I=>I.items.length);
+function drvPending(){return drvList().filter(I=>{const st=DRS.insp[I.id];return!st||st.updated!==I.updated||st.path!==drvPath(I).join("/")})}
+async function drvSyncInsp(I){await loadMeta(I);const base=drvPath(I),key=base.join("/");let st=DRS.insp[I.id];
+ if(!st||st.path!==key)st=DRS.insp[I.id]={path:key,media:{},updated:null};
+ const want=I.updated;
+ for(const x of I.items)for(let n=0;n<x.media.length;n++){const mid=x.media[n],m=await dbGet("media",mid);if(!m)continue;
+  const fn=mediaFileName(I,x,n,m),tag=fn+"|"+m.blob.size;if(st.media[mid]===tag)continue;
+  drvProg=fn.replace(/^.*\//,"");drvShow();const parts=fn.split("/");
+  await drvPut([...base,...parts.slice(0,-1)],parts[parts.length-1],m.blob.type?m.blob:new Blob([m.blob],{type:m.type||""}),true);st.media[mid]=tag;await drvSaveState()}
+ drvProg="Report PDF";drvShow();await drvPut(base,"Field-Report.pdf",await buildPdf(I),true);
+ drvProg="Excel";drvShow();await drvPut(base,"Observations.xlsx",await buildXlsx(I),true);
+ await drvPut(base,"inspection-data.json",new Blob([JSON.stringify({app:"sdusd-field-report",version:3,exported:new Date().toISOString(),inspection:I})],{type:"application/json"}),true);
+ st.updated=want;await drvSaveState()}
+async function drvSync(manual){if(!DRV||drvRunning)return;if(!navigator.onLine){if(manual)toast("No signal. Your inspections will sync when you're back online.");return}
+ drvRunning=true;DRS.err="";let done=0,failed=null;drvShow();
+ try{await flushSaves();const L=drvPending();
+  for(const I of L){drvProg=(I.info.site||"Inspection");drvShow();try{await drvSyncInsp(I);done++}catch(e){failed=e;break}}
+  if(!failed){DRS.last=new Date().toISOString()}else DRS.err=(failed&&failed.message)||"Sync stopped.";
+  await drvSaveState();
+  if(manual)toast(failed?DRS.err:done?done+" inspection"+(done===1?"":"s")+" synced to Google Drive.":"Everything is already in Google Drive.")}
+ finally{drvRunning=false;drvProg="";drvShow();setStat()}}
+function drvSoon(ms){if(!DRV||DRV.auto===false)return;clearTimeout(drvTimer);drvTimer=setTimeout(()=>drvSync(false),ms)}
+window.addEventListener("online",()=>drvSoon(5000));
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)drvSoon(8000)});
+function drvShow(){const el=$("drvStat");if(el)el.innerHTML=drvStatHTML();const b=$("dSync");if(b){b.disabled=drvRunning;b.textContent=drvRunning?"Syncing…":"Sync now"}}
+function drvStatHTML(){if(drvRunning)return`<b>Syncing…</b> ${esc(drvProg)}`;const n=drvPending().length;
+ const when=DRS.last?new Date(DRS.last).toLocaleString([],{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}):"never";
+ return(DRS.err?`<span style="color:var(--crit)">${esc(DRS.err)}</span><br>`:"")+`Last full sync: <b>${esc(when)}</b>`+(n?` · ${n} inspection${n===1?"":"s"} waiting`:` · all inspections are in Drive`)}
+function driveCard(){if(!PWA)return"";
+ if(!DRV)return`<section class="card tip"><h3>Google Drive sync</h3>
+  <p style="margin:0">Send every inspection, with its PDF, Excel, photos and video, to the district Google Drive folder. Paste the Drive setup code you were given, then tap Connect.</p>
+  <label class="f w" style="margin-top:10px"><span>Drive setup code</span><input id="dCode" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste setup code or link"></label>
+  <button type="button" class="btn pri" id="dConnect" style="width:100%;margin-top:10px">Connect Google Drive</button></section>`;
+ return`<section class="card tip"><h3>Google Drive sync</h3>
+  <p style="margin:0">Connected to <b>${esc(DRV.folder||"Drive folder")}</b>${DRV.owner?` (${esc(DRV.owner)})`:""}. Each inspection gets its own folder by site and date.</p>
+  <p class="muted" id="drvStat" style="margin:8px 0 0;font-size:14px">${drvStatHTML()}</p>
+  <div class="grid2" style="margin-top:10px"><button type="button" class="btn pri" id="dSync"${drvRunning?" disabled":""}>${drvRunning?"Syncing…":"Sync now"}</button>${DRV.link?`<a class="btn" style="text-decoration:none;color:inherit" href="${esc(DRV.link)}" target="_blank" rel="noopener">Open folder</a>`:`<span></span>`}</div>
+  <label class="check" style="margin-top:10px"><input id="dAuto" type="checkbox"${DRV.auto!==false?" checked":""}> Sync automatically when there's signal</label>
+  <button type="button" class="btn ghost sm danger" id="dOff" style="margin-top:8px">Disconnect this phone</button></section>`}
+async function drvConnect(btn){const cfg=drvParse($("dCode")&&$("dCode").value);if(!cfg){toast("That doesn't look like a Drive setup code.");return}
+ return withBtn(btn,"Connecting…",async()=>{const j=await drvCall({action:"ping"},cfg);DRV={...cfg,auto:true,folder:j.folder,owner:j.owner,link:j.url};await drvSaveCfg();render();toast("Connected to "+j.folder+". Syncing now…");drvSync(false)})}
+async function drvFromHash(){const m=location.hash.match(/drive=([A-Za-z0-9_\-]+)/);if(!m)return;try{history.replaceState(null,"",location.pathname+location.search)}catch(e){}
+ const cfg=drvParse(m[1]);if(!cfg){toast("That Drive setup link is damaged.");return}
+ try{const j=await drvCall({action:"ping"},cfg);DRV={...cfg,auto:true,folder:j.folder,owner:j.owner,link:j.url};await drvSaveCfg();S.view="more";render();
+  toast("Google Drive connected"+(standalone()?"":". If you use the home-screen app, paste the setup code there too: it keeps its own storage")+".",10000);drvSoon(3000)}
+ catch(e){toast(e.message||"Couldn't reach Google Drive.")}}
+
 /* ---------- backup / restore ---------- */
 async function backupAll(btn){return withBtn(btn,"Building backup…",async()=>{if(!window.JSZip)throw new Error("The zip tool didn't load. Check your signal and reopen the app.");await flushSaves();
  const z=new JSZip(),ids=new Set();S.insps.forEach(I=>I.items.forEach(x=>x.media.forEach(m=>ids.add(m))));const media=[];
@@ -1199,7 +1274,9 @@ async function loadSample(){const I=cur();Object.assign(I.info,{site:"Sample Ele
   S.insps=(await dbAll("insp"))||[];try{REPS=(await dbAll("reports"))||[]}catch(e){REPS=[]}}catch(e){S.insps=[]}
  for(const I of S.insps){I.items=I.items||[];I.info={site:"",project:"",projectNo:"",area:"",type:"Site Investigation",date:today(),time:"",inspector:"",company:"",weather:"",attendees:"",...I.info};for(const x of I.items){x.x=x.x||{};x.media=x.media||[]}}
  if(!cur()){const L=[...S.insps].sort((a,b)=>(b.updated||"").localeCompare(a.updated||""));if(L[0])S.cur=L[0].id;else{const N=newInsp();S.insps.push(N);S.cur=N.id;saveInsp(N,true)}saveMeta()}
+ await drvLoad();
  S.hdrOpen=!cur().items.length;render();setStat();
+ drvFromHash();drvSoon(4000);
 })();
 </script>
 
